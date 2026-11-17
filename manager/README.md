@@ -23,6 +23,7 @@ Submenu untuk mengelola semua instance GenieACS:
 - **Monitor Resources** — Pantau CPU/RAM/Network per instance secara real-time via `docker stats`.
 - **Pause / Unpause** — Freeze atau unfreeze instance tanpa menghentikan container.
 - **Uninstall Instance** — Hapus total container, image, volume, konfigurasi Nginx, L2TP user, dan route.
+- **SkyGenPanel (Add / Update / Remove)** — Tambah panel operator & portal pelanggan ke instance yang sudah ada, update image panel untuk semua instance, lihat info akses panel, atau hapus panel dari instance tertentu.
 
 ### [2] View Activity Log
 Baca riwayat semua aksi dari `log.txt`. Mendukung filter dan pencarian kata kunci.
@@ -39,7 +40,7 @@ Submenu untuk konfigurasi infrastruktur:
 
 - **Uninstall Services** — Hapus service yang terinstall
 
-- **Setup GenieACS Source** — Clone GenieACS source code (Stable v1.2 / Latest v1.3-dev) dari GitHub repository resmi. **Wajib dilakukan sebelum install instance pertama.**
+- **Setup Source (GenieACS & SkyGenPanel)** — Clone GenieACS source code (Stable v1.2 / Latest v1.3-dev) serta SkyGenPanel (`https://github.com/nasrulmufid/gacs-panel-by-skydashnet.git`) beserta build Docker image `gacs-farm/skygenpanel:latest`.
 
 ---
 
@@ -82,7 +83,9 @@ Submenu untuk konfigurasi infrastruktur:
 
 | Service | Subdomain | Protokol |
 |---|---|---|
-| UI | `acs-<nama>.domain.id` | HTTPS (jika SSL aktif) |
+| Panel Operator | `panel-<nama>.domain.id` | HTTPS (jika SSL aktif) |
+| Customer Portal | `portal-<nama>.domain.id` | HTTPS (jika SSL aktif) |
+| GenieACS UI | `acs-<nama>.domain.id` | HTTPS (jika SSL aktif) |
 | CWMP | `cwmp-<nama>.domain.id` | HTTP |
 | NBI | `nbi-<nama>.domain.id` | HTTP |
 | FS | `fs-<nama>.domain.id` | HTTP |

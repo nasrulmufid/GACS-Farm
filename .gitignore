@@ -10,6 +10,9 @@ instances/
 source/stable/
 source/latest/
 
+# SkyGenPanel source (cloned via Services menu)
+source/panel/
+
 # L2TP Manager (separate repo, not needed)
 source/L2TP-Manager/
 

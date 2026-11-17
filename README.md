@@ -19,6 +19,7 @@ CLI manager untuk deploy, monitor, dan manage **multi-instance GenieACS (TR-069 
 | **L2TP VPN Integration** | Otomatis buat L2TP user per instance untuk koneksi MikroTik |
 | **ONU Route Management** | Auto routing subnet ONU agar ACS bisa summon/push perangkat |
 | **Parameter Restore** | Restore provisions, virtual params, presets, UI config dari preset |
+| **SkyGenPanel Integration** | Auto-deploy panel operator & portal pelanggan per instance (`panel-<nama>` & `portal-<nama>`) |
 | **Version Support** | GenieACS Stable (v1.2) dan Latest (v1.3-dev) |
 | **Pause/Unpause** | Freeze instance tanpa menghentikan container |
 | **Activity Log** | Riwayat semua aksi dengan filter dan search |
@@ -96,19 +97,20 @@ Ikuti urutan ini di dalam manager:
 
 ```
 ┌─ 3. Services & Settings
-│   ├─ 4. Setup GenieACS Source  ← Clone source stable/latest
-│   ├─ 2. Install Services      ← Install L2TP, Nginx, Certbot
-│   └─ 1. Setup Domain & SSL    ← Konfigurasi domain + SSL
+│   ├─ 4. Setup Source           ← Clone GenieACS (stable/latest) & SkyGenPanel (+ build image)
+│   ├─ 2. Install Services       ← Install L2TP, Nginx, Certbot
+│   └─ 1. Setup Domain & SSL     ← Konfigurasi domain + SSL
 │
 └─ 1. Manage Instance
-    └─ 1. Install New Instance   ← Deploy GenieACS pertama
+    ├─ 1. Install New Instance   ← Deploy GenieACS + SkyGenPanel pertama
+    └─ 5. SkyGenPanel            ← Tambah/update panel ke instance yang sudah ada
 ```
 
 **Langkah detail:**
-1. Pilih `3` → Services & Settings → `4` Setup GenieACS Source → Clone Stable/Latest
+1. Pilih `3` → Services & Settings → `4` Setup Source → Clone Stable/Latest & SkyGenPanel
 2. Pilih `3` → Services & Settings → `2` Install Services → Install All
 3. Pilih `3` → Services & Settings → `1` Setup Domain & SSL
-4. Pilih `1` → Manage Instance → `1` Install New Instance
+4. Pilih `1` → Manage Instance → `1` Install New Instance (atau `5` SkyGenPanel untuk instance yang sudah ada)
 
 ---
 
@@ -140,6 +142,7 @@ sudo ./mostech-gacs.sh
   2. Monitor Resources
   3. Pause / Unpause
   4. Uninstall Instance
+  5. SkyGenPanel (Add / Update / Remove)
   0. Back
 ```
 
@@ -148,22 +151,24 @@ sudo ./mostech-gacs.sh
   L2TP: Active  │  Nginx: Active  │  Certbot: Ready
   Domain: domain.id  │  SSL: Active
   Source Stable: Ready  │  Source Latest: Ready
+  Panel Source: Ready  │  Panel Image: Built
 ──────────────────────────────────────────
   1. Setup Domain & SSL
   2. Install Services
   3. Uninstall Services
-  4. Setup GenieACS Source
+  4. Setup Source (GenieACS & SkyGenPanel)
   0. Back
 ```
 
 ### Install Instance — Auto Flow
 Script akan otomatis:
-- Alokasi port unik (CWMP/NBI/FS/UI)
+- Alokasi port unik (CWMP/NBI/FS/UI + Panel/Portal)
 - Build & start Docker containers
 - Generate Nginx proxy config
 - Buat L2TP VPN user + password
 - Prompt subnet ONU → auto route di VPS
 - Prompt restore parameter preset
+- Prompt deploy SkyGenPanel (otomatis terhubung ke `http://genieacs-nbi:7557`)
 - Tampilkan info koneksi lengkap + panduan MikroTik
 
 ---
@@ -209,7 +214,9 @@ http://172.16.101.1:<PORT_CWMP>
 ├── instances/                   # Instance data (runtime)
 │   └── <instance>/
 │       ├── docker-compose.yml
-│       └── .onu_subnet          # ONU subnet info
+│       ├── docker-compose.override.yml  # SkyGenPanel service (auto-merged)
+│       ├── .panel.env                   # SkyGenPanel JWT secrets
+│       └── .onu_subnet                  # ONU subnet info
 └── source/
     ├── deploy/
     │   ├── stable/Dockerfile
@@ -217,7 +224,8 @@ http://172.16.101.1:<PORT_CWMP>
     ├── GACS-Ubuntu-22.04/
     │   └── parameter/           # Preset BSON files
     ├── stable/                  # GenieACS v1.2 (clone via menu)
-    └── latest/                  # GenieACS v1.3 (clone via menu)
+    ├── latest/                  # GenieACS v1.3 (clone via menu)
+    └── panel/                   # SkyGenPanel source (clone via menu)
 ```
 
 ---
@@ -226,7 +234,9 @@ http://172.16.101.1:<PORT_CWMP>
 
 | Service | Subdomain | Protocol |
 |---|---|---|
-| Web UI | `acs-<nama>.domain.id` | HTTPS |
+| SkyGenPanel (Operator) | `panel-<nama>.domain.id` | HTTPS |
+| SkyGenPanel (Customer Portal) | `portal-<nama>.domain.id` | HTTPS |
+| GenieACS Web UI | `acs-<nama>.domain.id` | HTTPS |
 | CWMP | `cwmp-<nama>.domain.id` | HTTP |
 | NBI | `nbi-<nama>.domain.id` | HTTP |
 | FS | `fs-<nama>.domain.id` | HTTP |

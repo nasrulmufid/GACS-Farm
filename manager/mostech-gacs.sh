@@ -20,6 +20,12 @@ VERSION_TAG="v1.2"
 PARAM_DIR="${SOURCE_DIR}/GACS-Ubuntu-22.04/parameter"
 ROUTES_FILE="/etc/l2tp-onu-routes.conf"
 
+# SkyGenPanel (operator panel + customer portal, 1 per instance)
+PANEL_SRC_DIR="${SOURCE_DIR}/panel"
+PANEL_IMAGE="gacs-farm/skygenpanel:latest"
+DEFAULT_PANEL_REPO="https://github.com/nasrulmufid/gacs-panel-by-skydashnet.git"
+DEFAULT_PANEL_BRANCH="main"
+
 # L2TP Configuration
 L2TP_CONFIG="/etc/xl2tpd/xl2tpd.conf"
 PPP_CONFIG="/etc/ppp/options.xl2tpd"
@@ -112,8 +118,14 @@ log_action() {
 
 # --- Config ---
 load_config() {
-  BASE_DOMAIN="" CF_API_TOKEN="" CF_EMAIL="" SSL_ENABLED=""
+  BASE_DOMAIN="" CF_API_TOKEN="" CF_EMAIL="" SSL_ENABLED="" PANEL_REPO="" PANEL_BRANCH=""
   [ -f "$CONFIG_FILE" ] && source "$CONFIG_FILE"
+  PANEL_REPO="${PANEL_REPO//$'\r'/}"
+  PANEL_BRANCH="${PANEL_BRANCH//$'\r'/}"
+  if [[ ! "$PANEL_REPO" =~ ^(https?://|git@|ssh://) ]]; then
+    PANEL_REPO="$DEFAULT_PANEL_REPO"
+  fi
+  PANEL_BRANCH="${PANEL_BRANCH:-$DEFAULT_PANEL_BRANCH}"
 }
 
 save_config() {
@@ -122,6 +134,8 @@ BASE_DOMAIN="$BASE_DOMAIN"
 CF_API_TOKEN="$CF_API_TOKEN"
 CF_EMAIL="$CF_EMAIL"
 SSL_ENABLED="$SSL_ENABLED"
+PANEL_REPO="$PANEL_REPO"
+PANEL_BRANCH="$PANEL_BRANCH"
 EOF
 }
 
@@ -1091,6 +1105,11 @@ regenerate_all_nginx_confs() {
       p_fs=$(grep -A1 'genieacs-fs' "$cf" | grep -oP '\d+(?=:7567)' | head -1)
       p_ui=$(grep -A1 'genieacs-ui' "$cf" | grep -oP '\d+(?=:3000)' | head -1)
       [ -n "$p_ui" ] && generate_nginx_conf "$name" "$p_ui" "$p_cwmp" "$p_nbi" "$p_fs" && ok "$name"
+      local panel_ports pp po
+      if panel_ports=$(get_panel_ports "$name"); then
+        read -r pp po <<< "$panel_ports"
+        generate_panel_nginx_conf "$name" "$pp" "$po" && ok "$name (panel)"
+      fi
     fi
   done
 }
@@ -1196,6 +1215,471 @@ JSEOF
   else
     warn "Gagal update ACS URL otomatis. Update manual via GenieACS UI."
   fi
+}
+
+# ╔══════════════════════════════════════╗
+# ║            SKYGENPANEL               ║
+# ╚══════════════════════════════════════╝
+# One SkyGenPanel container per instance, defined in
+# instances/<name>/docker-compose.override.yml (auto-merged by Compose),
+# connected to the instance NBI via the compose network.
+
+panel_source_ready() {
+  [ -f "$PANEL_SRC_DIR/Dockerfile" ] && [ -f "$PANEL_SRC_DIR/backend/package.json" ]
+}
+
+panel_image_exists() {
+  docker image inspect "$PANEL_IMAGE" >/dev/null 2>&1
+}
+
+instance_has_panel() {
+  local f="$INSTANCES_DIR/$1/docker-compose.override.yml"
+  [ -f "$f" ] && grep -q "$PANEL_IMAGE" "$f"
+}
+
+setup_panel_source() {
+  load_config
+  header "SKYGENPANEL SOURCE"
+  info "Repo: ${W}$PANEL_REPO${N} (branch: ${W}$PANEL_BRANCH${N})"
+
+  if [ -d "$PANEL_SRC_DIR/.git" ]; then
+    step "Updating SkyGenPanel source..."
+    git -C "$PANEL_SRC_DIR" remote set-url origin "$PANEL_REPO" >/dev/null 2>&1
+    if git -C "$PANEL_SRC_DIR" fetch --depth 1 origin "$PANEL_BRANCH" &&
+       git -C "$PANEL_SRC_DIR" reset --hard FETCH_HEAD >/dev/null 2>&1; then
+      ok "Source updated: ${W}$(git -C "$PANEL_SRC_DIR" log -1 --format='%h %s' 2>/dev/null)${N}"
+      log_action "PANEL" "Source updated ($PANEL_REPO @ $PANEL_BRANCH)"
+      return 0
+    fi
+    warn "Fetch gagal, mencoba re-clone bersih..."
+    rm -rf "$PANEL_SRC_DIR"
+  fi
+
+  if [ -e "$PANEL_SRC_DIR" ]; then
+    err "Folder $PANEL_SRC_DIR sudah ada tapi bukan git repository."
+    info "Hapus/rename folder tersebut lalu ulangi."
+    return 1
+  fi
+
+  step "Cloning SkyGenPanel..."
+  git clone --depth 1 -b "$PANEL_BRANCH" "$PANEL_REPO" "$PANEL_SRC_DIR" 2>&1 | tail -1
+  if panel_source_ready; then
+    ok "SkyGenPanel source cloned!"
+    log_action "PANEL" "Source cloned ($PANEL_REPO @ $PANEL_BRANCH)"
+    return 0
+  fi
+  err "Clone failed!"
+  return 1
+}
+
+set_panel_repo() {
+  header "SKYGENPANEL REPOSITORY"
+  load_config
+  info "Repo  : ${W}$PANEL_REPO${N}"
+  info "Branch: ${W}$PANEL_BRANCH${N}"
+  local new_repo new_branch
+  read -p "$(echo -e "${B}►${N} Repo URL baru (Enter = tetap): ")" new_repo
+  read -p "$(echo -e "${B}►${N} Branch baru (Enter = tetap): ")" new_branch
+
+  if [ -n "$new_repo" ]; then
+    if [ "$new_repo" == "default" ]; then
+      PANEL_REPO="$DEFAULT_PANEL_REPO"
+    elif [[ ! "$new_repo" =~ ^(https?://|git@|ssh://)[A-Za-z0-9@:/._~+-]+$ ]]; then
+      err "Format repo URL tidak valid! Harus diawali https:// atau git@"
+      info "Contoh: $DEFAULT_PANEL_REPO"
+      return
+    else
+      PANEL_REPO="$new_repo"
+    fi
+  fi
+  if [ -n "$new_branch" ]; then
+    if [[ ! "$new_branch" =~ ^[A-Za-z0-9._/-]+$ ]]; then
+      err "Format branch tidak valid!"; return
+    fi
+    PANEL_BRANCH="$new_branch"
+  fi
+  save_config
+  log_action "PANEL" "Repo set to $PANEL_REPO @ $PANEL_BRANCH"
+  ok "Disimpan. Jalankan 'Clone / Update SkyGenPanel' untuk menerapkan."
+}
+
+build_panel_image() {
+  if ! panel_source_ready; then
+    err "Source SkyGenPanel belum tersedia!"
+    info "Jalankan: ${W}Services & Settings → Setup Source → Clone / Update SkyGenPanel${N}"
+    return 1
+  fi
+
+  # Ensure backend/scripts is copied before `npm ci --omit=dev` so the
+  # package.json postinstall (`node scripts/install-cli.js`) can find it.
+  if [ -f "$PANEL_SRC_DIR/Dockerfile" ] && ! grep -q "COPY backend/scripts" "$PANEL_SRC_DIR/Dockerfile"; then
+    sed -i '/COPY backend\/package\*\.json \.\//a COPY backend/scripts ./scripts' "$PANEL_SRC_DIR/Dockerfile"
+  fi
+
+  # Ensure seed.js reads GENIEACS_URL from env if the upstream repo has not been updated yet.
+  local seed_file="$PANEL_SRC_DIR/backend/src/config/seed.js"
+  if [ -f "$seed_file" ] && ! grep -q "process.env.GENIEACS_URL" "$seed_file"; then
+    sed -i "s/genieAcsUrl: '',/genieAcsUrl: process.env.GENIEACS_URL || '',/" "$seed_file"
+  fi
+
+  # Exclude GACS-Farm instance subdomains (panel-*, portal-*, acs-*, cwmp-*, nbi-*, fs-*)
+  # from RemoteProxyService so setting remoteProxyBaseDomain never hijacks the panel URL.
+  local proxy_file="$PANEL_SRC_DIR/backend/src/services/remoteProxyService.js"
+  if [ -f "$proxy_file" ] && ! grep -q "RESERVED_SUBDOMAIN_PREFIXES" "$proxy_file"; then
+    sed -i "s/RESERVED_SUBDOMAINS.has(sub)/RESERVED_SUBDOMAINS.has(sub) || \/^\\(panel\|portal\|acs\|cwmp\|nbi\|fs\\)-\/i.test(sub)/g" "$proxy_file"
+  fi
+
+  # Remove any accidentally tracked local database or .env from build context.
+  rm -rf "$PANEL_SRC_DIR/backend/data" "$PANEL_SRC_DIR/backend/.env"
+
+  step "Building image ${W}$PANEL_IMAGE${N} (bisa beberapa menit)..."
+  if docker build -t "$PANEL_IMAGE" "$PANEL_SRC_DIR"; then
+    ok "Image ${W}$PANEL_IMAGE${N} built."
+    log_action "PANEL" "Image built ($PANEL_IMAGE)"
+    return 0
+  fi
+  err "Build image SkyGenPanel gagal."
+  log_action "PANEL" "FAILED - image build"
+  return 1
+}
+
+ensure_panel_image() {
+  panel_image_exists && return 0
+  if ! panel_source_ready; then
+    local ans
+    read -p "$(echo -e "${Y}?${N} Source SkyGenPanel belum ada. Clone sekarang? (Y/n): ")" ans
+    [[ "$ans" =~ ^[nN]$ ]] && return 1
+    setup_panel_source || return 1
+  fi
+  build_panel_image
+}
+
+generate_secret() {
+  if command -v openssl &>/dev/null; then
+    openssl rand -hex 48
+  else
+    head -c 48 /dev/urandom | od -An -tx1 | tr -d ' \n'
+  fi
+}
+
+write_panel_env() {
+  local name="$1"
+  local env_file="$INSTANCES_DIR/$name/.panel.env"
+  # Never overwrite: changing JWT_SECRET invalidates sessions and makes
+  # encrypted customer WiFi credentials unreadable.
+  [ -f "$env_file" ] && return 0
+  (
+    umask 077
+    cat > "$env_file" <<EOF
+# SkyGenPanel secrets for instance '${name}' - generated by GACS-Farm.
+# JANGAN diubah/dihapus: mengubah JWT_SECRET membuat sesi hangus dan
+# password WiFi pelanggan yang terenkripsi tidak bisa dibaca lagi.
+JWT_SECRET=$(generate_secret)
+PORTAL_JWT_SECRET=$(generate_secret)
+EOF
+  )
+}
+
+get_panel_ports() {
+  local f="$INSTANCES_DIR/$1/docker-compose.override.yml"
+  [ -f "$f" ] || return 1
+  local pp po
+  pp=$(grep -oE '[0-9]+:5890' "$f" | head -1 | cut -d: -f1)
+  po=$(grep -oE '[0-9]+:5891' "$f" | head -1 | cut -d: -f1)
+  [ -n "$pp" ] && [ -n "$po" ] || return 1
+  echo "$pp $po"
+}
+
+write_panel_override() {
+  local name="$1" port_panel="$2" port_portal="$3"
+  load_config
+
+  local cors="http://localhost:${port_panel}"
+  local sch="http"
+  local remote_enabled="false"
+  if [ -n "$BASE_DOMAIN" ]; then
+    [ "$SSL_ENABLED" == "true" ] && sch="https"
+    cors="${sch}://panel-${name}.${BASE_DOMAIN},${sch}://portal-${name}.${BASE_DOMAIN}"
+    remote_enabled="true"
+  fi
+
+  cat > "$INSTANCES_DIR/$name/docker-compose.override.yml" <<EOF
+# Generated by GACS-Farm - SkyGenPanel for instance '${name}'.
+# Docker Compose merges this file automatically with docker-compose.yml.
+services:
+  panel:
+    image: ${PANEL_IMAGE}
+    restart: always
+    env_file: .panel.env
+    environment:
+      - APP_ENV=production
+      - APP_HOST=0.0.0.0
+      - PORTAL_HOST=0.0.0.0
+      - APP_PORT=5890
+      - PORTAL_PORT=5891
+      - TRUST_PROXY=1
+      - DATA_DIR=/var/lib/skygenpanel
+      - INSTANCE_NAME=${name}
+      - GENIEACS_URL=http://genieacs-nbi:7557
+      - REMOTE_PROXY_ENABLED=${remote_enabled}
+      - REMOTE_PROXY_BASE_DOMAIN=${BASE_DOMAIN}
+      - REMOTE_PROXY_SCHEME=${sch}
+      - CORS_ORIGINS=${cors}
+    volumes:
+      - panel-data:/var/lib/skygenpanel
+    ports:
+      - "${port_panel}:5890"
+      - "${port_portal}:5891"
+    networks:
+      - genieacs-net
+    depends_on:
+      - genieacs-nbi
+
+volumes:
+  panel-data:
+EOF
+}
+
+generate_panel_nginx_conf() {
+  local name="$1" port_panel="$2" port_portal="$3"
+  load_config
+  [ -z "$BASE_DOMAIN" ] && return 0
+
+  # "<name>.panel.conf": dots are not allowed in instance names, so this
+  # can never collide with another instance's "<name>.conf".
+  local conf="$NGINX_CONF_DIR/${name}.panel.conf"
+  : > "$conf"
+
+  # Route <SerialNumber>-<instance>.<BASE_DOMAIN> to this instance's panel so
+  # every instance supports Remote Device Web simultaneously under one wildcard cert.
+  local escaped_domain="${BASE_DOMAIN//./\\.}"
+  local panel_server_names="panel-${name}.${BASE_DOMAIN} ~^[^.]+-${name}\\.${escaped_domain}\$"
+  if ! grep -ql "\*\.${BASE_DOMAIN}" "$NGINX_CONF_DIR"/*.panel.conf 2>/dev/null; then
+    panel_server_names="${panel_server_names} *.${BASE_DOMAIN}"
+  fi
+
+  local pair sub port sname
+  for pair in "panel-${name}:${port_panel}" "portal-${name}:${port_portal}"; do
+    sub="${pair%:*}"
+    port="${pair##*:}"
+    sname="${sub}.${BASE_DOMAIN}"
+    [ "$sub" == "panel-${name}" ] && sname="$panel_server_names"
+    if [ "$SSL_ENABLED" == "true" ]; then
+      cat >> "$conf" <<EOF
+server {
+    listen 80;
+    server_name ${sname};
+    return 301 https://\$host\$request_uri;
+}
+server {
+    listen 443 ssl;
+    server_name ${sname};
+    ssl_certificate /etc/letsencrypt/live/${BASE_DOMAIN}/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/${BASE_DOMAIN}/privkey.pem;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    ssl_ciphers HIGH:!aNULL:!MD5;
+    location / {
+        proxy_pass http://host.docker.internal:${port};
+        proxy_http_version 1.1;
+        proxy_read_timeout 120s;
+        proxy_set_header Host \$host;
+        proxy_set_header X-Real-IP \$remote_addr;
+        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto \$scheme;
+    }
+}
+EOF
+    else
+      cat >> "$conf" <<EOF
+server {
+    listen 80;
+    server_name ${sname};
+    location / {
+        proxy_pass http://host.docker.internal:${port};
+        proxy_http_version 1.1;
+        proxy_read_timeout 120s;
+        proxy_set_header Host \$host;
+        proxy_set_header X-Real-IP \$remote_addr;
+        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto \$scheme;
+    }
+}
+EOF
+    fi
+  done
+  reload_nginx
+  log_action "NGINX" "Panel proxy config for '$name' created"
+}
+
+remove_panel_nginx_conf() {
+  local name="$1"
+  if [ -f "$NGINX_CONF_DIR/${name}.panel.conf" ]; then
+    rm -f "$NGINX_CONF_DIR/${name}.panel.conf"
+    reload_nginx
+    log_action "NGINX" "Panel proxy config for '$name' removed"
+  fi
+}
+
+deploy_panel() {
+  local name="$1"
+  local dir="$INSTANCES_DIR/$name"
+  [ -f "$dir/docker-compose.yml" ] || { err "Instance '$name' tidak ditemukan."; return 1; }
+
+  if ! ensure_panel_image; then
+    err "Image SkyGenPanel tidak tersedia, panel dilewati."
+    return 1
+  fi
+
+  local ports port_panel port_portal
+  if ports=$(get_panel_ports "$name"); then
+    read -r port_panel port_portal <<< "$ports"
+  else
+    step "Allocating panel ports..."
+    port_panel=$(get_random_free_port)
+    port_portal=$(get_random_free_port)
+    while [ "$port_portal" == "$port_panel" ]; do port_portal=$(get_random_free_port); done
+  fi
+
+  write_panel_env "$name"
+  write_panel_override "$name" "$port_panel" "$port_portal"
+
+  step "Starting SkyGenPanel container..."
+  if ! (cd "$dir" && $DOCKER_COMPOSE up -d --force-recreate --no-deps panel); then
+    err "Gagal menjalankan container SkyGenPanel."
+    log_action "PANEL" "FAILED - deploy for '$name'"
+    return 1
+  fi
+
+  # Ensure Docker containers (panel Remote Proxy & GenieACS CWMP summon) can
+  # reach ONU private subnets over L2TP ppp+ interfaces via MASQUERADE.
+  if [ -n "$FW_CMD" ]; then
+    $FW_CMD -t nat -C POSTROUTING -o ppp+ -j MASQUERADE 2>/dev/null || $FW_CMD -t nat -A POSTROUTING -o ppp+ -j MASQUERADE 2>/dev/null
+    $FW_CMD -C FORWARD -o ppp+ -j ACCEPT 2>/dev/null || $FW_CMD -I FORWARD 1 -o ppp+ -j ACCEPT 2>/dev/null
+    $FW_CMD -C FORWARD -i ppp+ -j ACCEPT 2>/dev/null || $FW_CMD -I FORWARD 1 -i ppp+ -j ACCEPT 2>/dev/null
+    fw_save
+  fi
+
+  generate_panel_nginx_conf "$name" "$port_panel" "$port_portal"
+  log_action "PANEL" "Deployed for '$name' | PANEL=$port_panel PORTAL=$port_portal"
+  ok "SkyGenPanel '${W}$name${N}' running (panel=:${W}$port_panel${N}, portal=:${W}$port_portal${N})."
+  return 0
+}
+
+show_panel_info() {
+  local name="$1" ports pp po
+  ports=$(get_panel_ports "$name") || return 0
+  read -r pp po <<< "$ports"
+  load_config
+  if [ -n "$BASE_DOMAIN" ]; then
+    local sch="http"
+    [ "$SSL_ENABLED" == "true" ] && sch="https"
+    echo -e "  ${C}Panel${N}   : ${W}${sch}://panel-${name}.${BASE_DOMAIN}${N}"
+    echo -e "  ${C}Portal${N}  : ${W}${sch}://portal-${name}.${BASE_DOMAIN}${N}"
+  fi
+  echo -e "  ${D}Panel direct: PANEL=:$pp | PORTAL=:$po${N}"
+  echo -e "  ${D}Buka panel → buat akun admin pertama (setup wizard).${N}"
+  echo -e "  ${D}GenieACS URL (otomatis): http://genieacs-nbi:7557${N}"
+}
+
+remove_panel() {
+  local name="$1"
+  local dir="$INSTANCES_DIR/$name"
+
+  warn "Ini akan menghapus SkyGenPanel '${W}$name${N}' beserta datanya (akun, mapping, pelanggan)!"
+  local confirm
+  read -p "$(echo -e "${R}✘${N} Ketik ${W}$name${N} untuk konfirmasi: ")" confirm
+  [ "$confirm" != "$name" ] && { warn "Cancelled."; return; }
+
+  step "Stopping & removing panel container..."
+  (cd "$dir" && $DOCKER_COMPOSE rm -s -f panel >/dev/null 2>&1)
+
+  local project vols
+  project=$(echo "$name" | tr '[:upper:]' '[:lower:]')
+  vols=$(docker volume ls -q --filter "label=com.docker.compose.project=${project}" --filter "label=com.docker.compose.volume=panel-data")
+  [ -n "$vols" ] && docker volume rm $vols >/dev/null 2>&1
+
+  rm -f "$dir/docker-compose.override.yml" "$dir/.panel.env"
+  remove_panel_nginx_conf "$name"
+  log_action "PANEL" "Removed from '$name'"
+  ok "SkyGenPanel removed from '$name'."
+}
+
+update_all_panels() {
+  header "UPDATE SKYGENPANEL"
+  setup_panel_source || return
+  build_panel_image || return
+
+  shopt -s nullglob
+  local DIRS=("$INSTANCES_DIR"/*/)
+  shopt -u nullglob
+  local count=0
+  for dir in "${DIRS[@]}"; do
+    local name
+    name=$(basename "$dir")
+    if instance_has_panel "$name"; then
+      step "Recreating panel '${W}$name${N}'..."
+      deploy_panel "$name" && ((count++))
+    fi
+  done
+  ok "Panel updated on ${W}$count${N} instance(s)."
+  info "Image lama (dangling) bisa dibersihkan dengan: ${W}docker image prune${N}"
+}
+
+manage_panel_menu() {
+  while true; do
+    clear
+    header "SKYGENPANEL"
+    local src_label img_label
+    panel_source_ready && src_label="${G}Ready${N}" || src_label="${R}Missing${N}"
+    panel_image_exists && img_label="${G}Built${N}" || img_label="${D}None${N}"
+    echo -e "  ${D}Source:${N} $src_label  │  ${D}Image:${N} $img_label"
+    divider
+    echo -e "  ${C}▸${N} ${W}1${N}  ➕  Add / Redeploy panel ke instance"
+    echo -e "  ${C}▸${N} ${W}2${N}  🔄  Update panel (pull source + rebuild + recreate semua)"
+    echo -e "  ${C}▸${N} ${W}3${N}  ℹ️   Show panel info"
+    echo -e "  ${C}▸${N} ${W}4${N}  🗑️   Remove panel dari instance"
+    echo -e "  ${C}▸${N} ${W}0${N}  ↩️   Back"
+    divider
+    local choice
+    read -p "$(echo -e "${B}►${N} Pilihan: ")" choice
+
+    case $choice in
+      1)
+        header "ADD SKYGENPANEL"
+        if list_instances && select_instance "Pilih nomor instance:"; then
+          instance_has_panel "$SELECTED_INSTANCE" && info "Instance sudah punya panel → redeploy (data & port tetap)."
+          if deploy_panel "$SELECTED_INSTANCE"; then
+            divider
+            show_panel_info "$SELECTED_INSTANCE"
+          fi
+        fi
+        ;;
+      2) update_all_panels ;;
+      3)
+        header "PANEL INFO"
+        if list_instances && select_instance "Pilih nomor instance:"; then
+          if instance_has_panel "$SELECTED_INSTANCE"; then
+            show_panel_info "$SELECTED_INSTANCE"
+          else
+            warn "Instance '$SELECTED_INSTANCE' belum punya panel."
+          fi
+        fi
+        ;;
+      4)
+        header "REMOVE SKYGENPANEL"
+        if list_instances && select_instance "Pilih nomor instance:"; then
+          if instance_has_panel "$SELECTED_INSTANCE"; then
+            remove_panel "$SELECTED_INSTANCE"
+          else
+            warn "Instance '$SELECTED_INSTANCE' belum punya panel."
+          fi
+        fi
+        ;;
+      0) return ;;
+      *) err "Invalid option." ;;
+    esac
+    echo ""; read -p "$(echo -e "${D}Press Enter to continue...${N}")"
+  done
 }
 
 # ╔══════════════════════════════════════╗
@@ -1368,6 +1852,16 @@ EOF
     fi
   fi
 
+  # --- SkyGenPanel ---
+  local PANEL_OK=""
+  echo ""
+  read -p "$(echo -e "${Y}?${N} Deploy SkyGenPanel (panel operator + portal pelanggan) untuk instance ini? (Y/n): ")" DO_PANEL
+  if [[ ! "$DO_PANEL" =~ ^[nN]$ ]]; then
+    deploy_panel "$INSTANCE_NAME" && PANEL_OK="1"
+  else
+    info "Skipped SkyGenPanel. Bisa ditambahkan nanti via Manage Instance → SkyGenPanel."
+  fi
+
   log_action "INSTALL" "DONE - '$INSTANCE_NAME' deployed"
 
   divider
@@ -1389,6 +1883,13 @@ EOF
 
   echo -e "\n  ${D}Direct access:${N}"
   echo -e "  ${D}UI=:$PORT_UI | CWMP=:$PORT_CWMP | NBI=:$PORT_NBI | FS=:$PORT_FS${N}"
+
+  if [ -n "$PANEL_OK" ]; then
+    echo ""
+    divider
+    echo -e "  ${C}SkyGenPanel:${N}"
+    show_panel_info "$INSTANCE_NAME"
+  fi
 
   # --- L2TP Info ---
   if [ -n "$L2TP_USER_PASS" ] && [ -n "$L2TP_USER_IP" ]; then
@@ -1444,10 +1945,12 @@ list_instances() {
   for dir in "${DIRS[@]}"; do
     local name=$(basename "$dir")
     local running=$(cd "$dir" 2>/dev/null && $DOCKER_COMPOSE ps --status running -q 2>/dev/null | wc -l)
+    local panel_tag=""
+    instance_has_panel "$name" && panel_tag=" ${C}[panel]${N}"
     if [ "$running" -gt 0 ]; then
-      echo -e "  ${W}$i.${N} $name ${G}(${running} containers running)${N}"
+      echo -e "  ${W}$i.${N} $name ${G}(${running} containers running)${N}${panel_tag}"
     else
-      echo -e "  ${W}$i.${N} $name ${D}(stopped)${N}"
+      echo -e "  ${W}$i.${N} $name ${D}(stopped)${N}${panel_tag}"
     fi
     INSTANCE_LIST+=("$name")
     ((i++))
@@ -1537,9 +2040,12 @@ uninstall_instance() {
 
     step "Removing containers, images, volumes..."
     cd "$TARGET_DIR" || return
-    $DOCKER_COMPOSE down -v --rmi all
+    # --rmi local: removes the per-instance GenieACS images but keeps the
+    # shared SkyGenPanel image used by other instances.
+    $DOCKER_COMPOSE down -v --rmi local
     cd /
     remove_nginx_conf "$INSTANCE_NAME"
+    remove_panel_nginx_conf "$INSTANCE_NAME"
     rm -rf "$TARGET_DIR"
     log_action "UNINSTALL" "'$INSTANCE_NAME' fully removed"
     ok "$INSTANCE_NAME deleted."
@@ -1599,6 +2105,7 @@ manage_instance_menu() {
     echo -e "  ${C}▸${N} ${W}2${N}  📊  Monitor Resources"
     echo -e "  ${C}▸${N} ${W}3${N}  ⏸️   Pause / Unpause"
     echo -e "  ${C}▸${N} ${W}4${N}  🗑️   Uninstall Instance"
+    echo -e "  ${C}▸${N} ${W}5${N}  🖥️   SkyGenPanel (Add / Update / Remove)"
     echo -e "  ${C}▸${N} ${W}0${N}  ↩️   Back"
     divider
     read -p "$(echo -e "${B}►${N} Pilihan: ")" INST_MENU
@@ -1608,6 +2115,7 @@ manage_instance_menu() {
       2) monitor_instance ;;
       3) pause_instance ;;
       4) uninstall_instance ;;
+      5) manage_panel_menu; continue ;;
       0) return ;;
       *) err "Invalid option." ;;
     esac
@@ -1623,20 +2131,26 @@ manage_instance_menu() {
 # --- Setup GenieACS Source ---
 setup_genieacs_source() {
   header "SETUP GENIEACS SOURCE"
+  load_config
 
   local stable_ok="${R}Missing${N}"
   local latest_ok="${R}Missing${N}"
+  local panel_ok="${R}Missing${N}"
   [ -f "$SOURCE_DIR/stable/package.json" ] && stable_ok="${G}Ready${N}"
   [ -f "$SOURCE_DIR/latest/package.json" ] && latest_ok="${G}Ready${N}"
+  panel_source_ready && panel_ok="${G}Ready${N}"
 
   echo ""
   echo -e "  ${D}Stable (v1.2):${N} $stable_ok"
   echo -e "  ${D}Latest (v1.3):${N} $latest_ok"
+  echo -e "  ${D}SkyGenPanel :${N} $panel_ok  ${D}($PANEL_REPO @ $PANEL_BRANCH)${N}"
   divider
 
   echo -e "  ${W}1.${N} Clone Stable (v1.2)"
   echo -e "  ${W}2.${N} Clone Latest (v1.3-dev)"
   echo -e "  ${W}3.${N} Clone Both"
+  echo -e "  ${W}4.${N} Clone / Update SkyGenPanel (+ build image)"
+  echo -e "  ${W}5.${N} Set SkyGenPanel repo / branch"
   echo -e "  ${W}0.${N} Back"
   divider
   read -p "$(echo -e "${B}►${N} Pilihan: ")" SRC_CHOICE
@@ -1660,8 +2174,23 @@ setup_genieacs_source() {
         [ -f "$SOURCE_DIR/latest/package.json" ] && ok "Latest cloned!" || err "Clone failed!"
       fi
       ;;
+    4)
+      if setup_panel_source && build_panel_image; then
+        if ls "$INSTANCES_DIR"/*/docker-compose.override.yml >/dev/null 2>&1; then
+          read -p "$(echo -e "${Y}?${N} Recreate panel di semua instance dengan image baru? (y/n): ")" RECREATE
+          if [[ "$RECREATE" =~ ^[yY]$ ]]; then
+            for dir in "$INSTANCES_DIR"/*/; do
+              local n
+              n=$(basename "$dir")
+              instance_has_panel "$n" && deploy_panel "$n"
+            done
+          fi
+        fi
+      fi
+      ;;
+    5) set_panel_repo ;;
     0) return ;;
-    *) err "Invalid." ;;
+    *) [[ "$SRC_CHOICE" =~ ^[13]$ ]] || err "Invalid." ;;
   esac
 }
 
@@ -1686,12 +2215,16 @@ services_menu() {
     echo -e "  ${D}L2TP:${N} $l2tp_status  │  ${D}Nginx:${N} $nginx_status  │  ${D}Certbot:${N} $certbot_status"
     echo -e "  ${D}Domain:${N} ${W}${BASE_DOMAIN:-none}${N}  │  ${D}SSL:${N} $([ "$SSL_ENABLED" == "true" ] && echo -e "${G}Active${N}" || echo -e "${D}Off${N}")"
     echo -e "  ${D}Source Stable:${N} $stable_label  │  ${D}Source Latest:${N} $latest_label"
+    local panel_src_label panel_img_label
+    panel_source_ready && panel_src_label="${G}Ready${N}" || panel_src_label="${R}Missing${N}"
+    panel_image_exists && panel_img_label="${G}Built${N}" || panel_img_label="${D}None${N}"
+    echo -e "  ${D}Panel Source:${N} $panel_src_label  │  ${D}Panel Image:${N} $panel_img_label"
     divider
 
     echo -e "  ${C}▸${N} ${W}1${N}  🌐  Setup Domain & SSL"
     echo -e "  ${C}▸${N} ${W}2${N}  📥  Install Services"
     echo -e "  ${C}▸${N} ${W}3${N}  📤  Uninstall Services"
-    echo -e "  ${C}▸${N} ${W}4${N}  📦  Setup GenieACS Source"
+    echo -e "  ${C}▸${N} ${W}4${N}  📦  Setup Source (GenieACS & SkyGenPanel)"
     echo -e "  ${C}▸${N} ${W}0${N}  ↩️   Back"
     divider
     read -p "$(echo -e "${B}►${N} Pilihan: ")" SVC_MENU
